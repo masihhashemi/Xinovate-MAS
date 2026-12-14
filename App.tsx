@@ -1901,20 +1901,8 @@ const App: React.FC = () => {
             } else {
                 const errorMessage = e instanceof Error ? e.message : JSON.stringify(e);
                 
-                // Specific handling for Veo 404 (often due to missing project access/billing)
                 if (errorMessage.includes("404") || errorMessage.includes("NOT_FOUND") || errorMessage.includes("Requested entity was not found")) {
-                     if ((window as any).aistudio) {
-                         onProgress("Veo model requires a paid project key. Opening selection dialog...");
-                         try {
-                             await (window as any).aistudio.openSelectKey();
-                             setVideoGenerationError("API Key updated. Please try generating the video again.");
-                         } catch (keyError) {
-                             console.error(keyError);
-                             setVideoGenerationError("Failed to update API key. Please refresh and try again.");
-                         }
-                     } else {
-                         setVideoGenerationError("Video generation failed (404). Ensure your API key has access to the Veo model.");
-                     }
+                     setVideoGenerationError("Video generation failed (404). Ensure your configured API key has access to video generation.");
                 } else {
                     console.error("Video generation failed in App:", e);
                     setVideoGenerationError(errorMessage);

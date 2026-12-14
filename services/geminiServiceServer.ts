@@ -1,5 +1,5 @@
 
-import { GoogleGenAI, Type, GenerateContentResponse } from "@google/genai";
+import { GoogleGenAI, Type, GenerateContentResponse, ThinkingLevel } from "@google/genai";
 import { AgentRole, ResearchOutput, LeanCanvasOutput, ValuePropositionCanvasOutput, StoryboardOutput, StoryboardPanel, FinancialPlanningOutput, ModelMode, CustomerPersonaOutput, EmpathyMapCanvasOutput, StrategyOutput, RiskAnalysisOutput, TechnicalArchitectOutput, GoToMarketOutput, GroundingSource, StrategicDirective, ProblemStatementOutput, IdeationOutput, AllCritiquesOutput, SolutionSelectionOutput, Critique, SolutionEnhancementOutput, ReportData, RedTeamOutput, EthicsOracleOutput, FounderDnaOutput, FounderInput, SuccessScoreOutput, FinancialProjectionYear, FinancialScenario, CashFlowModelOutput, CashFlowAssumptions, IpStrategyOutput, TechnologyResearchOutput, SolutionScoringOutput, TalentStrategyOutput, PitchDeckOutput, IdealCoFounderProfile, SuggestedFounderProfile, VentureAnalystOutput, FounderAnalysisProfile, InvestmentMemoOutput, MvpDefinition, ProblemFrame } from '../types';
 import { IMAGE_GENERATION_TOKEN_COST } from "../constants";
 
@@ -54,8 +54,8 @@ const formatCurrencyForPrompt = (value: number): string => {
     return `$${Math.round(value)}`;
 };
 
-const getModel = (mode: ModelMode): string => {
-    return mode === 'fast' ? 'gemini-2.5-flash' : 'gemini-3-pro-preview';
+const getModel = (_mode: ModelMode): string => {
+    return 'gemini-4-hydrogen';
 };
 
 
@@ -73,22 +73,106 @@ const getDirectiveInstruction = (directive: StrategicDirective): string => {
     }
 };
 
-const callGeminiWithSchema = async <T>(agentName: AgentRole | string, systemInstruction: string, userPrompt: string, responseSchema: any, modelMode: ModelMode, retries = 3, delayMs = 10000, temperatureOverride?: number, attemptedFallback = false): Promise<GeminiServiceResponse<T>> => {
+const FALLBACK_LITE_MODEL = 'gemini-3.5-flash-lite';
+
+const isTransientOrQuotaError = (error: any): { isRateLimit: boolean; isQuota: boolean; isOverloaded: boolean } => {
+    const errorContent = ((error?.toString() || '') + JSON.stringify(error)).toLowerCase();
+    const isQuota = errorContent.includes("429") || errorContent.includes("resource_exhausted") || errorContent.includes("quota");
+    const isOverloaded = errorContent.includes("503") || errorContent.includes("unavailable") || errorContent.includes("high demand");
+    return {
+        isRateLimit: isQuota || isOverloaded,
+        isQuota,
+        isOverloaded,
+    };
+};
+
+const callGeminiText = async (
+    agentName: string,
+    systemInstruction: string,
+    userPrompt: string,
+    modelMode: ModelMode,
+    retries = 2,
+    delayMs = 2000,
+    useFallbackModel = false
+): Promise<GenerateContentResponse> => {
+    const modelName = useFallbackModel ? FALLBACK_LITE_MODEL : getModel(modelMode);
+    try {
+        const config: any = { systemInstruction };
+        if (!useFallbackModel && modelMode === 'fast') {
+            config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+        }
+        return await ai.models.generateContent({
+            model: modelName,
+            contents: userPrompt,
+            config,
+        });
+    } catch (error: any) {
+        const { isRateLimit } = isTransientOrQuotaError(error);
+        if (isRateLimit) {
+            if (!useFallbackModel) {
+                console.warn(`${agentName} hit limit/load on ${modelName}. Falling back to ${FALLBACK_LITE_MODEL}.`);
+                return callGeminiText(agentName, systemInstruction, userPrompt, modelMode, retries, delayMs, true);
+            }
+            if (retries > 0) {
+                console.warn(`${agentName} retrying on ${modelName} in ${delayMs / 1000}s... (${retries} retries left)`);
+                await delay(delayMs);
+                return callGeminiText(agentName, systemInstruction, userPrompt, modelMode, retries - 1, delayMs * 2, true);
+            }
+        }
+        throw error;
+    }
+};
+
+const callGeminiWithSearchFallback = async (
+    agentName: string,
+    systemInstruction: string,
+    userPrompt: string,
+    modelMode: ModelMode
+): Promise<GenerateContentResponse> => {
+    const modelName = getModel(modelMode);
+    try {
+        return await ai.models.generateContent({
+            model: modelName,
+            contents: userPrompt,
+            config: {
+                systemInstruction,
+                tools: [{ googleSearch: {} }],
+            },
+        });
+    } catch (error: any) {
+        const { isRateLimit } = isTransientOrQuotaError(error);
+        if (isRateLimit) {
+            console.warn(`${agentName} Google Search grounding unavailable (quota/load). Continuing with direct Gemini synthesis.`);
+            const fallbackInstruction = `${systemInstruction}\n\nNote: Live web search is currently unavailable for this request. Provide a thorough, analytical response using your knowledge base and clearly avoid fabricating external URLs.`;
+            return callGeminiText(agentName, fallbackInstruction, userPrompt, modelMode);
+        }
+        throw error;
+    }
+};
+
+const callGeminiWithSchema = async <T>(
+    agentName: AgentRole | string,
+    systemInstruction: string,
+    userPrompt: string,
+    responseSchema: any,
+    modelMode: ModelMode,
+    retries = 2,
+    delayMs = 3000,
+    _temperatureOverride?: number,
+    attemptedFallback = false
+): Promise<GeminiServiceResponse<T>> => {
+    const modelName = attemptedFallback ? FALLBACK_LITE_MODEL : getModel(modelMode);
     try {
         const config: any = {
             systemInstruction: systemInstruction,
-            temperature: temperatureOverride ?? 0.7,
             responseMimeType: "application/json",
             responseSchema: responseSchema,
         };
         
-        if (modelMode === 'fast') {
-             config.thinkingConfig = { thinkingBudget: 0 };
-        } else if (modelMode === 'creative' && temperatureOverride === undefined) {
-             config.temperature = 1.0;
+        if (!attemptedFallback && modelMode === 'fast') {
+             config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
         }
 
-        const modelName = getModel(modelMode);
         const response: GenerateContentResponse = await ai.models.generateContent({ model: modelName, contents: userPrompt, config });
         
         const usage: Usage = {
@@ -97,30 +181,28 @@ const callGeminiWithSchema = async <T>(agentName: AgentRole | string, systemInst
             total: response.usageMetadata?.totalTokenCount || 0
         };
 
-        const jsonString = response.text.trim();
+        const jsonString = (response.text ?? "{}").trim();
         return { data: JSON.parse(jsonString), usage };
     } catch (error: any) {
         const errorContent = ((error?.toString() || '') + JSON.stringify(error)).toLowerCase();
-        const isRateLimitError = errorContent.includes("429") || errorContent.includes("503") || errorContent.includes("resource_exhausted") || errorContent.includes("quota");
+        const { isRateLimit } = isTransientOrQuotaError(error);
 
-        if (isRateLimitError) {
-            // FALLBACK LOGIC: If we are not already using 'fast' mode, try switching to it.
-            // 'fast' mode (Flash) typically has higher limits and is cheaper.
-            if (modelMode !== 'fast' && !attemptedFallback) {
-                console.warn(`Quota/Rate limit hit for ${agentName} on ${getModel(modelMode)}. Falling back to 'fast' model (gemini-2.5-flash).`);
-                return callGeminiWithSchema(agentName, systemInstruction, userPrompt, responseSchema, 'fast', retries, delayMs, temperatureOverride, true);
+        if (isRateLimit) {
+            if (!attemptedFallback) {
+                console.warn(`Quota/load hit for ${agentName} on ${modelName}. Falling back to ${FALLBACK_LITE_MODEL}.`);
+                return callGeminiWithSchema(agentName, systemInstruction, userPrompt, responseSchema, 'fast', retries, delayMs, _temperatureOverride, true);
             }
 
             if (retries > 0) {
                 const isHardQuotaError = errorContent.includes('daily limit') || errorContent.includes('plan and billing');
                 if (isHardQuotaError) {
-                    console.error(`API call for ${agentName} failed due to a hard quota limit (e.g., daily limit). Not retrying.`, error);
-                    throw new Error(`The ${agentName} agent failed due to a daily quota limit. Please check your API plan or try again tomorrow.`);
+                    console.error(`API call for ${agentName} failed due to a hard quota limit. Not retrying.`, error);
+                    throw new Error(`The ${agentName} agent exceeded API quota. Please check your plan and billing or update your API key in Settings > Secrets.`);
                 }
 
-                console.warn(`API call for ${agentName} failed (rate limit). Retrying in ${delayMs / 1000}s... (${retries} retries left)`);
+                console.warn(`API call for ${agentName} failed (rate limit/load). Retrying in ${delayMs / 1000}s... (${retries} retries left)`);
                 await delay(delayMs);
-                return callGeminiWithSchema(agentName, systemInstruction, userPrompt, responseSchema, modelMode, retries - 1, delayMs * 2, temperatureOverride, attemptedFallback);
+                return callGeminiWithSchema(agentName, systemInstruction, userPrompt, responseSchema, modelMode, retries - 1, delayMs * 2, _temperatureOverride, attemptedFallback);
             }
         }
         
@@ -435,31 +517,8 @@ ${userContext}
 
     researchUserPrompt += `\n\nAnalyze: Problem Summary, Target Audience (Demographics/Needs), Market Analysis (Size/Growth), Competitive Landscape (2-3 competitors with strengths/weaknesses), Technological Analysis, Trends/Opportunities, and Ethical Considerations.`;
 
-    const makeRequest = async (prompt: string, retries = 3, delayMs = 10000): Promise<GenerateContentResponse> => {
-        const agentName = `${AgentRole.PROBLEM_RESEARCH} (Web Search)`;
-        const modelName = getModel(modelMode);
-        try {
-            return await ai.models.generateContent({
-                model: modelName,
-                contents: prompt,
-                config: {
-                    systemInstruction: commonSystemInstruction,
-                    temperature: 0.2,
-                    tools: [{ googleSearch: {} }],
-                },
-            });
-        } catch (e: any) {
-            // ... (error handling logic same as before) ...
-            const errorContent = ((e?.toString() || '') + JSON.stringify(e)).toLowerCase();
-            const isRateLimitError = errorContent.includes("429") || errorContent.includes("503") || errorContent.includes("resource_exhausted") || errorContent.includes("quota");
-
-            if (retries > 0 && isRateLimitError) {
-                console.warn(`API call for ${agentName} failed (rate limit). Retrying...`);
-                await delay(delayMs);
-                return makeRequest(prompt, retries - 1, delayMs * 2);
-            }
-            throw e;
-        }
+    const makeRequest = async (prompt: string): Promise<GenerateContentResponse> => {
+        return callGeminiWithSearchFallback(`${AgentRole.PROBLEM_RESEARCH} (Web Search)`, commonSystemInstruction, prompt, modelMode);
     };
     
     // 1. Initial Broad Search
@@ -484,7 +543,7 @@ ${userContext}
             totalUsage = sumUsage(totalUsage, gapResponse.usage);
 
             // B. Parallel Deep Dives
-            const deepDivePromises = gapResponse.data.queries.map(q => makeRequest(`Deep dive search for: ${q}. Focus on specific data, statistics, and examples.`, 2, 5000));
+            const deepDivePromises = gapResponse.data.queries.map(q => makeRequest(`Deep dive search for: ${q}. Focus on specific data, statistics, and examples.`));
             const deepDiveResults = await Promise.allSettled(deepDivePromises);
 
             let deepDiveContext = "";
@@ -503,12 +562,7 @@ ${userContext}
                 const synthesizerSystemInstruction = "You are the Lead Researcher. Combine the 'Initial Research' and 'Deep Dive Findings' into one cohesive, masterful Deep Research Report. Ensure all original sections are preserved and enriched with new data. Do NOT output JSON, just the structured text.";
                 const synthesizerPrompt = `Initial Research:\n${aggregatedText}\n\nDeep Dive Findings:\n${deepDiveContext}\n\nSynthesize the final report.`;
                 
-                // Using standard generateContent (no tools, just text processing)
-                const synthResponse = await ai.models.generateContent({
-                    model: getModel(modelMode),
-                    contents: synthesizerPrompt,
-                    config: { systemInstruction: synthesizerSystemInstruction }
-                });
+                const synthResponse = await callGeminiText(`${AgentRole.PROBLEM_RESEARCH} (Synthesis)`, synthesizerSystemInstruction, synthesizerPrompt, modelMode);
                 
                 if (synthResponse.text) {
                     aggregatedText = synthResponse.text;
@@ -721,18 +775,9 @@ Your report MUST include the following distinct sections:
 6.  **Leading Experts & Research Hubs**: Identify 1-2 leading academics, researchers, or university labs in this field. For each, provide their name, affiliation, specialization, and a link to their profile or lab page.
 Cite your sources for all sections using markers like [1], [2], etc.`;
 
-    const makeRequest = async (retries = 3, delayMs = 10000): Promise<GenerateContentResponse> => {
+    const makeRequest = async (): Promise<GenerateContentResponse> => {
         const agentName = `${AgentRole.TECHNOLOGY_SCOUT} (Web Search)`;
-        const modelName = getModel(modelMode);
-        try {
-            return await ai.models.generateContent({
-                model: modelName, contents: userPrompt,
-                config: { systemInstruction, temperature: 0.2, tools: [{ googleSearch: {} }] },
-            });
-        } catch (e) {
-            console.error(`${agentName} failed during web search:`, e);
-            throw new Error(`The ${agentName} agent failed during the web search phase.`);
-        }
+        return callGeminiWithSearchFallback(agentName, systemInstruction, userPrompt, modelMode);
     };
     
     const researchResponse = await makeRequest();
@@ -1003,11 +1048,7 @@ Your output must be a structured text report with citations. The report should i
 4.  **IP Strategy Recommendation**: A high-level recommendation (e.g., pursue utility patent, rely on trade secrets, focus on defensive publication).`;
 
     const makeRequest = async () => {
-        const modelName = getModel(modelMode);
-        return await ai.models.generateContent({
-            model: modelName, contents: userPrompt,
-            config: { systemInstruction, temperature: 0.2, tools: [{ googleSearch: {} }] },
-        });
+        return callGeminiWithSearchFallback(`${AgentRole.IP_STRATEGIST} (Web Search)`, systemInstruction, userPrompt, modelMode);
     };
 
     const runAndParse = async (): Promise<GeminiServiceResponse<IpStrategyOutput>> => {
@@ -1105,12 +1146,8 @@ Ideal Co-Founder Profile to find:
 Find 3 real-world examples.`;
     
     const makeRequest = async () => {
-         const modelName = getModel(modelMode);
-         return await ai.models.generateContent({
-            model: modelName, contents: userPrompt,
-            config: { systemInstruction, temperature: 0.5, tools: [{ googleSearch: {} }] },
-        });
-    }
+         return callGeminiWithSearchFallback("Talent Scout (Web Search)", systemInstruction, userPrompt, modelMode);
+    };
     
     const response = await makeRequest();
     const researchText = response.text;
@@ -1610,11 +1647,7 @@ export const runFounderResearch = (founderName: string, modelMode: ModelMode): P
     const userPrompt = `Find professional information about "${founderName}" and provide a summary.`;
     
     const runAndParse = async (): Promise<GeminiServiceResponse<{ summary: string | null }>> => {
-         const modelName = getModel(modelMode);
-         const response = await ai.models.generateContent({
-            model: modelName, contents: userPrompt,
-            config: { systemInstruction, temperature: 0.2, tools: [{ googleSearch: {} }] },
-        });
+         const response = await callGeminiWithSearchFallback("Founder Research (Web Search)", systemInstruction, userPrompt, modelMode);
 
         const text = response.text.trim();
         const usage: Usage = {
@@ -1697,7 +1730,7 @@ You must answer all questions strictly from the perspective of ${persona.name}. 
     ];
 
     const response = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
+        model: 'gemini-4-hydrogen',
         contents,
         config: { systemInstruction },
     });
