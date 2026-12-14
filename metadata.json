@@ -1,0 +1,9 @@
+{
+  "name": "Copy of Xinovates: MAS Idea Generator + 4 Masih",
+  "description": "Pitch Deck Creation Version 2 + Access ",
+  "requestFramePermissions": [],
+  "prompt": "",
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
